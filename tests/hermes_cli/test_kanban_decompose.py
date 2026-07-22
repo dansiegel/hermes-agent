@@ -293,6 +293,85 @@ def test_decompose_unknown_assignee_falls_back_to_default(kanban_home):
     assert child.assignee == "fallback"
 
 
+def test_decompose_preserved_writer_falls_back_to_single_task(kanban_home):
+    body = (
+        "Resume this task only. Do not create a second implementation card or "
+        "worktree. Preserve staged, unstaged, and untracked state."
+    )
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn, title="continue dirty implementation", body=body,
+            workspace_kind="worktree", workspace_path="/repo/dirty", triage=True,
+        )
+
+    llm_payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "incorrectly split implementation",
+        "tasks": [
+            {"title": "writer A", "body": "write", "assignee": "engineer", "parents": []},
+            {"title": "writer B", "body": "write", "assignee": "engineer", "parents": []},
+        ],
+    })
+    patches = _patch_list_profiles(["orchestrator", "engineer"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(llm_payload), _patch_extra_body():
+            outcome = decomp.decompose_task(tid, author="auto-decomposer")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok, outcome.reason
+    assert outcome.fanout is False
+    assert "exclusive-writer" in outcome.reason
+    with kb.connect() as conn:
+        root = kb.get_task(conn, tid)
+        comments = kb.list_comments(conn, tid)
+        tasks = kb.list_tasks(conn, limit=20)
+    assert root.status == "ready"
+    assert len(tasks) == 1
+    assert any("exclusive-writer" in comment.body for comment in comments)
+
+
+def test_decompose_passes_isolated_workspace_and_read_only_metadata(kanban_home):
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn, title="safe fanout", workspace_kind="worktree",
+            workspace_path="/repo/shared", triage=True,
+        )
+
+    llm_payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "isolated writers and audit can run concurrently",
+        "tasks": [
+            {"title": "writer A", "body": "write", "assignee": "engineer", "parents": [],
+             "workspace_kind": "worktree", "workspace_path": "/repo/.worktrees/a"},
+            {"title": "writer B", "body": "write", "assignee": "engineer", "parents": [],
+             "workspace_kind": "worktree", "workspace_path": "/repo/.worktrees/b"},
+            {"title": "audit", "body": "read", "assignee": "reviewer", "parents": [],
+             "read_only": True},
+        ],
+    })
+    patches = _patch_list_profiles(["orchestrator", "engineer", "reviewer"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(llm_payload), _patch_extra_body():
+            outcome = decomp.decompose_task(tid, author="auto-decomposer")
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert outcome.ok, outcome.reason
+    with kb.connect() as conn:
+        children = [kb.get_task(conn, child_id) for child_id in outcome.child_ids]
+    assert [child.status for child in children] == ["ready", "ready", "ready"]
+    assert [child.workspace_path for child in children[:2]] == [
+        "/repo/.worktrees/a", "/repo/.worktrees/b"
+    ]
+
+
 def test_decompose_handles_malformed_llm_json(kanban_home):
     with kb.connect() as conn:
         tid = kb.create_task(conn, title="x", triage=True)

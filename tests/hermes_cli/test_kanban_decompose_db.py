@@ -228,3 +228,85 @@ def test_decompose_per_child_workspace_override(kanban_home):
         inh = kb.get_task(conn, child_ids[1])
     assert over.workspace_path == "/other/repo"
     assert inh.workspace_path == proj
+
+
+def test_decompose_rejects_parallel_writers_in_preserved_workspace(kanban_home):
+    """Incident regression: preserved state must not fan out into child writers."""
+    workspace = "/repo/dirty-preserved-worktree"
+    body = (
+        "Resume this task only. Do not create a second implementation card or "
+        "worktree. Preserve staged, unstaged, and untracked state."
+    )
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn, title="continue dirty implementation", body=body,
+            workspace_kind="worktree", workspace_path=workspace, triage=True,
+        )
+        with pytest.raises(ValueError, match="exclusive-writer constraint"):
+            kb.decompose_triage_task(
+                conn, tid, root_assignee="orchestrator",
+                children=[{"title": "writer A"}, {"title": "writer B"}],
+                author="decomposer",
+            )
+        assert kb.get_task(conn, tid).status == "triage"
+        assert len(kb.list_tasks(conn, limit=20)) == 1
+
+
+def test_decompose_rejects_parallel_same_workspace_writers(kanban_home):
+    workspace = "/repo/shared-worktree"
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn, title="shared code", workspace_kind="worktree",
+            workspace_path=workspace, triage=True,
+        )
+        with pytest.raises(ValueError, match="mutable workspace collision"):
+            kb.decompose_triage_task(
+                conn, tid, root_assignee="orchestrator",
+                children=[{"title": "writer A"}, {"title": "writer B"}],
+                author="decomposer",
+            )
+        assert kb.get_task(conn, tid).status == "triage"
+
+
+def test_decompose_allows_serialized_same_workspace_writers(kanban_home):
+    workspace = "/repo/shared-worktree"
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn, title="serialized writers", workspace_kind="worktree",
+            workspace_path=workspace, triage=True,
+        )
+        child_ids = kb.decompose_triage_task(
+            conn, tid, root_assignee="orchestrator",
+            children=[
+                {"title": "writer A"},
+                {"title": "writer B", "parents": [0]},
+            ],
+            author="decomposer",
+        )
+        assert child_ids is not None
+        assert kb.get_task(conn, child_ids[0]).status == "ready"
+        assert kb.get_task(conn, child_ids[1]).status == "todo"
+
+
+def test_decompose_allows_isolated_and_read_only_fanout(kanban_home):
+    workspace = "/repo/shared-worktree"
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn, title="safe fanout", workspace_kind="worktree",
+            workspace_path=workspace, triage=True,
+        )
+        child_ids = kb.decompose_triage_task(
+            conn, tid, root_assignee="orchestrator",
+            children=[
+                {"title": "isolated writer A", "workspace_kind": "worktree",
+                 "workspace_path": "/repo/.worktrees/a"},
+                {"title": "isolated writer B", "workspace_kind": "worktree",
+                 "workspace_path": "/repo/.worktrees/b"},
+                {"title": "read only audit", "read_only": True},
+            ],
+            author="decomposer",
+        )
+        assert child_ids is not None
+        assert [kb.get_task(conn, child_id).status for child_id in child_ids] == [
+            "ready", "ready", "ready"
+        ]

@@ -70,7 +70,10 @@ Output a single JSON object with this exact shape:
         "title": "<concrete task title, imperative voice, <= 80 chars>",
         "body":  "<detailed spec for the worker on this child task>",
         "assignee": "<profile name from the roster, or null for default>",
-        "parents": [<int>, ...]
+        "parents": [<int>, ...],
+        "workspace_kind": "<optional: scratch, dir, or worktree>",
+        "workspace_path": "<optional absolute path for dir/worktree>",
+        "read_only": false
       },
       ...
     ]
@@ -89,6 +92,12 @@ Rules:
     and the system will route to the default_assignee.
   - Each child task body is what a fresh worker will read with no other
     context — be specific about goal, approach, and acceptance criteria.
+  - Do not create concurrent writers for one dir/worktree. Use dependency
+    parents to serialize writers, give writers isolated worktrees, or set
+    read_only=true only for children that will not modify their workspace.
+  - If the original task explicitly says to preserve dirty/staged/unstaged/
+    untracked state, resume one existing task only, or prohibits another
+    implementation card/worktree, return fanout=false.
 
 When the task is genuinely a single unit of work (no useful decomposition),
 return:
@@ -385,6 +394,38 @@ def decompose_task(
             task_id, False, "decomposer returned fanout=true with empty tasks list",
         )
 
+    if kb.requires_exclusive_workspace_writer(task.body):
+        assignee_val = task.assignee or _normalize_assignee_choice(
+            parsed.get("assignee"),
+            default_assignee=default_assignee,
+            valid_names=valid_names,
+        )
+        with kb.connect_closing() as conn:
+            ok = kb.specify_triage_task(
+                conn,
+                task_id,
+                title=task.title,
+                body=task.body,
+                assignee=assignee_val,
+                author=audit_author,
+            )
+            if ok:
+                kb.add_comment(
+                    conn,
+                    task_id,
+                    audit_author,
+                    "Decomposition guard kept this as one task: explicit "
+                    "exclusive-writer/preserved-state constraint forbids child writers.",
+                )
+        if not ok:
+            return DecomposeOutcome(
+                task_id, False, "task moved out of triage before exclusive-writer fallback",
+            )
+        return DecomposeOutcome(
+            task_id, True, "single task (exclusive-writer constraint)",
+            fanout=False, new_title=task.title,
+        )
+
     # Rewrite invalid assignees to the default fallback. Never leave a
     # task with assignee=None — the user explicitly does not want that.
     children: list[dict] = []
@@ -422,12 +463,21 @@ def decompose_task(
             parents = []
         # Clean parent indices: drop non-int and out-of-range.
         clean_parents = [p for p in parents if isinstance(p, int) and 0 <= p < len(raw_tasks) and p != idx]
-        children.append({
+        child: dict = {
             "title": title.strip()[:200],
             "body": body.strip(),
             "assignee": chosen,
             "parents": clean_parents,
-        })
+        }
+        workspace_kind = entry.get("workspace_kind")
+        workspace_path = entry.get("workspace_path")
+        if isinstance(workspace_kind, str) and workspace_kind in {"scratch", "dir", "worktree"}:
+            child["workspace_kind"] = workspace_kind
+        if isinstance(workspace_path, str) and workspace_path.strip():
+            child["workspace_path"] = workspace_path.strip()
+        if entry.get("read_only") is True:
+            child["read_only"] = True
+        children.append(child)
 
     try:
         with kb.connect_closing() as conn:

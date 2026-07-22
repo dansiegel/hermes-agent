@@ -5650,6 +5650,89 @@ def specify_triage_task(
     return True
 
 
+_EXCLUSIVE_WRITER_CONSTRAINT_RE = re.compile(
+    r"""(?ix)
+    (?:
+        \b(?:single|one)\s+(?:preserved\s+)?(?:writer|implementation(?:\s+(?:card|task))?)\b
+      | \bresume\s+(?:this|the)\s+(?:task|card)\s+only\b
+      | \bdo\s+not\s+create\s+(?:a\s+)?(?:second|another|parallel)\s+
+        (?:implementation\s+)?(?:card|task|worktree)\b
+      | \bpreserve\b.{0,80}\b(?:dirty|staged|unstaged|untracked|working\s+tree|workspace\s+state)\b
+      | \b(?:dirty|staged|unstaged|untracked|working\s+tree|workspace\s+state)\b.{0,80}\bpreserve\b
+    )
+    """
+)
+
+
+def requires_exclusive_workspace_writer(body: Optional[str]) -> bool:
+    """Return whether explicit task text requires a single preserved writer."""
+    return bool(body and _EXCLUSIVE_WRITER_CONSTRAINT_RE.search(body))
+
+
+def _workspace_collision_key(kind: object, path: object) -> Optional[tuple[str, str]]:
+    """Return a normalized key for a mutable shared workspace, if any."""
+    if kind not in {"dir", "worktree"} or not isinstance(path, str) or not path.strip():
+        return None
+    normalized = os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+    return str(kind), normalized
+
+
+def _validate_decomposition_workspace_safety(
+    *,
+    root_body: Optional[str],
+    root_workspace_kind: str,
+    root_workspace_path: Optional[str],
+    children: list[dict],
+) -> None:
+    """Reject executable fan-out that could concurrently mutate one workspace."""
+    mutable: list[tuple[int, tuple[str, str]]] = []
+    for idx, child in enumerate(children):
+        if child.get("read_only") is True:
+            continue
+        kind = child.get("workspace_kind") or root_workspace_kind
+        if child.get("workspace_path"):
+            path = child["workspace_path"]
+        elif kind == root_workspace_kind:
+            path = root_workspace_path
+        else:
+            path = None
+        key = _workspace_collision_key(kind, path)
+        if key is not None:
+            mutable.append((idx, key))
+
+    if requires_exclusive_workspace_writer(root_body) and mutable:
+        raise ValueError(
+            "exclusive-writer constraint: source task explicitly preserves "
+            "workspace state; keep it as one task instead of creating child writers"
+        )
+
+    parents = [set(child.get("parents") or []) for child in children]
+
+    def _depends_on(child_idx: int, ancestor_idx: int) -> bool:
+        pending = list(parents[child_idx])
+        visited: set[int] = set()
+        while pending:
+            current = pending.pop()
+            if current == ancestor_idx:
+                return True
+            if current not in visited:
+                visited.add(current)
+                pending.extend(parents[current])
+        return False
+
+    for left_pos, (left_idx, left_key) in enumerate(mutable):
+        for right_idx, right_key in mutable[left_pos + 1:]:
+            if left_key != right_key:
+                continue
+            if _depends_on(left_idx, right_idx) or _depends_on(right_idx, left_idx):
+                continue
+            raise ValueError(
+                "mutable workspace collision: child writers share "
+                f"{left_key[0]} {left_key[1]!r} without a dependency chain; "
+                "use isolated worktrees, mark read_only children, or serialize them"
+            )
+
+
 def decompose_triage_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -5743,7 +5826,7 @@ def decompose_triage_task(
     child_ids: list[str] = []
     with write_txn(conn):
         root_row = conn.execute(
-            "SELECT id, status, tenant, workspace_kind, workspace_path "
+            "SELECT id, status, body, tenant, workspace_kind, workspace_path "
             "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
@@ -5758,6 +5841,12 @@ def decompose_triage_task(
         # override with its own 'workspace_kind' / 'workspace_path'.
         root_ws_kind = root_row["workspace_kind"] or "scratch"
         root_ws_path = root_row["workspace_path"]
+        _validate_decomposition_workspace_safety(
+            root_body=root_row["body"],
+            root_workspace_kind=root_ws_kind,
+            root_workspace_path=root_ws_path,
+            children=children,
+        )
 
         # Create children. Status is 'todo' regardless of parents — we
         # link them under the root AFTER creation so the dispatcher
