@@ -4959,3 +4959,61 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
     # Still usable after with-block exit (the leak).
     conn.execute("SELECT 1").fetchone()
     conn.close()  # explicit close to avoid leaking THIS test
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows taskkill /T regression")
+def test_windows_reclaim_terminates_and_verifies_worker_descendant_tree(monkeypatch):
+    """Only the recorded worker tree is killed; an unrelated sibling survives."""
+    import psutil
+
+    grandchild = "import time; time.sleep(60)"
+    child = (
+        "import subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {grandchild!r}]); time.sleep(60)"
+    )
+    worker = subprocess.Popen([sys.executable, "-c", child])
+    unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        for _ in range(50):
+            if len(psutil.Process(worker.pid).children(recursive=True)) >= 2:
+                break
+            time.sleep(0.1)
+        descendants = psutil.Process(worker.pid).children(recursive=True)
+        assert len(descendants) >= 2
+
+        monkeypatch.setattr(kb, "_claimer_id", lambda: "local:test")
+        result = kb._terminate_reclaimed_worker(
+            worker.pid, "local:test", task_id="t_process_tree",
+        )
+
+        assert result["terminated"] is True
+        assert worker.pid in result["tree_pids"]
+        assert result["remaining_pids"] == []
+        assert unrelated.poll() is None
+    finally:
+        for proc in (worker, unrelated):
+            if proc.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    check=False,
+                )
+
+
+def test_windows_reclaim_reports_remaining_descendant_pids(monkeypatch):
+    """A failed tree kill stays unconfirmed and carries task-scoped evidence."""
+    monkeypatch.setattr(kb, "_IS_WINDOWS", True)
+    monkeypatch.setattr(kb, "_claimer_id", lambda: "local:test")
+    monkeypatch.setattr(kb, "_snapshot_windows_process_tree", lambda _pid: [(101, 1.0), (102, 2.0)])
+    attempts: list[int] = []
+    monkeypatch.setattr(kb, "_terminate_windows_process_tree", lambda pid: attempts.append(pid))
+    monkeypatch.setattr(kb, "_remaining_windows_process_tree", lambda _tree: [102])
+
+    result = kb._terminate_reclaimed_worker(101, "local:test", task_id="t_survivor")
+
+    assert result["terminated"] is False
+    assert result["tree_attempts"] == 2
+    assert result["remaining_pids"] == [102]
+    assert "t_survivor" in result["termination_error"]
+    assert "102" in result["termination_error"]
+    assert attempts == [101, 101]

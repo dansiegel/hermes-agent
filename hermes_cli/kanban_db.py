@@ -4138,7 +4138,7 @@ def release_stale_claims(
             continue
 
         termination = _terminate_reclaimed_worker(
-            row["worker_pid"], row["claim_lock"], signal_fn=signal_fn,
+            row["worker_pid"], row["claim_lock"], task_id=row["id"], signal_fn=signal_fn,
         )
         # Never release a claim while our own worker is still alive: that would
         # spawn a duplicate beside it. Hold the claim and retry next tick.
@@ -4218,8 +4218,14 @@ def reclaim_task(
         return False
     prev_lock = row["claim_lock"]
     termination = _terminate_reclaimed_worker(
-        row["worker_pid"], prev_lock, signal_fn=signal_fn,
+        row["worker_pid"], prev_lock, task_id=task_id, signal_fn=signal_fn,
     )
+    if _worker_survived_termination(termination):
+        _defer_reclaim_for_live_worker(
+            conn, task_id, prev_lock, int(time.time()), termination,
+            reason="manual_reclaim_worker_alive",
+        )
+        return False
     with write_txn(conn):
         cur = conn.execute(
             "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
@@ -6585,9 +6591,18 @@ def _terminate_reclaimed_worker(
     pid: Optional[int],
     claim_lock: Optional[str],
     *,
+    task_id: Optional[str] = None,
     signal_fn=None,
 ) -> dict[str, Any]:
-    """Best-effort host-local worker termination for reclaim paths."""
+    """Terminate and verify one host-local worker and its owned process tree.
+
+    Windows cannot safely infer ownership from a command line: PIDs can be
+    reused and several workers may run the same command.  Snapshot descendants
+    from the recorded root before termination, then use ``taskkill /T /F`` and
+    verify those exact process identities are gone.  The snapshot is bounded by
+    the root's real parent-child tree, so unrelated worker processes are never
+    selected.
+    """
     import signal
 
     info: dict[str, Any] = {
@@ -6596,6 +6611,10 @@ def _terminate_reclaimed_worker(
         "termination_attempted": False,
         "terminated": False,
         "sigkill": False,
+        "task_id": task_id,
+        "tree_pids": [],
+        "remaining_pids": [],
+        "tree_attempts": 0,
     }
     if not pid or pid <= 0 or not claim_lock:
         return info
@@ -6609,6 +6628,35 @@ def _terminate_reclaimed_worker(
         os.kill if hasattr(os, "kill") else None
     )
     if kill is None:
+        return info
+
+    if _IS_WINDOWS and signal_fn is None:
+        tree = _snapshot_windows_process_tree(int(pid))
+        info["tree_pids"] = [entry[0] for entry in tree]
+        info["termination_attempted"] = True
+        for attempt in range(2):
+            info["tree_attempts"] = attempt + 1
+            try:
+                _terminate_windows_process_tree(int(pid))
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                # taskkill can report a stale root after a concurrent exit.
+                # Verification, not its exit code, decides whether this task
+                # tree is actually gone.
+                info["termination_error"] = str(exc)
+            remaining = _remaining_windows_process_tree(tree)
+            info["remaining_pids"] = remaining
+            if not remaining:
+                info["terminated"] = True
+                return info
+            time.sleep(0.25)
+        info["remaining_pids"] = _remaining_windows_process_tree(tree)
+        if info["remaining_pids"]:
+            info["termination_error"] = (
+                f"Windows process tree survived for task {task_id or 'unknown'}: "
+                f"remaining PIDs {info['remaining_pids']}"
+            )
         return info
 
     info["termination_attempted"] = True
@@ -6641,6 +6689,71 @@ def _terminate_reclaimed_worker(
 
     info["terminated"] = not _pid_alive(pid)
     return info
+
+
+def _snapshot_windows_process_tree(pid: int) -> list[tuple[int, float]]:
+    """Return the recorded root and its live descendants with birth identity.
+
+    ``psutil`` binds each returned process to its creation time, preventing a
+    recycled PID from being mistaken for the original worker descendant during
+    post-termination verification.  Failure is conservative: retain the root
+    so we still verify it, but do not select processes by command line.
+    """
+    try:
+        import psutil
+
+        root = psutil.Process(pid)
+        processes = [root, *root.children(recursive=True)]
+        result: list[tuple[int, float]] = []
+        for process in processes:
+            try:
+                result.append((int(process.pid), float(process.create_time())))
+            except (psutil.Error, OSError):
+                continue
+        return result
+    except Exception:
+        return [(int(pid), 0.0)]
+
+
+def _remaining_windows_process_tree(tree: list[tuple[int, float]]) -> list[int]:
+    """Return surviving members of a prior Windows process-tree snapshot."""
+    try:
+        import psutil
+
+        remaining: list[int] = []
+        for pid, created_at in tree:
+            try:
+                process = psutil.Process(pid)
+                if created_at <= 0 or abs(process.create_time() - created_at) < 0.001:
+                    if process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
+                        remaining.append(pid)
+            except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+                continue
+        return remaining
+    except Exception:
+        return [pid for pid, _created_at in tree if _pid_alive(pid)]
+
+
+def _terminate_windows_process_tree(pid: int) -> None:
+    """Use Windows' recorded-parent task tree killer without opening a console."""
+    from hermes_cli._subprocess_compat import windows_hide_flags
+
+    try:
+        result = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=windows_hide_flags(),
+        )
+    except FileNotFoundError:
+        import signal
+
+        os.kill(pid, signal.SIGTERM)
+        return
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout or "").strip()
+        raise OSError(details or f"taskkill failed for PID {pid}")
 
 
 def _worker_survived_termination(termination: dict) -> bool:
@@ -6796,31 +6909,15 @@ def enforce_max_runtime(
 
         pid = int(row["worker_pid"])
         tid = row["id"]
-        # SIGTERM then SIGKILL. Keep it simple: 5 s grace. Workers that
-        # want a cleaner shutdown can install their own SIGTERM handler
-        # before the grace expires.
-        killed = False
-        kill = signal_fn if signal_fn is not None else (
-            os.kill if hasattr(os, "kill") else None
+        termination = _terminate_reclaimed_worker(
+            pid, lock, task_id=tid, signal_fn=signal_fn,
         )
-        if kill is not None:
-            try:
-                kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-            # Short polling wait — no time.sleep on the write txn.
-            for _ in range(10):
-                if not _pid_alive(pid):
-                    break
-                time.sleep(0.5)
-            if _pid_alive(pid):
-                try:
-                    # signal.SIGKILL doesn't exist on Windows.
-                    _sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-                    kill(pid, _sigkill)
-                    killed = True
-                except (ProcessLookupError, OSError):
-                    pass
+        if _worker_survived_termination(termination):
+            _defer_reclaim_for_live_worker(
+                conn, tid, lock, now, termination,
+                reason="max_runtime_worker_alive",
+            )
+            continue
 
         with write_txn(conn):
             cur = conn.execute(
@@ -6836,8 +6933,8 @@ def enforce_max_runtime(
                     "pid": pid,
                     "elapsed_seconds": int(elapsed),
                     "limit_seconds": int(row["max_runtime_seconds"]),
-                    "sigkill": killed,
                 }
+                payload.update(termination)
                 run_id = _end_run(
                     conn, tid,
                     outcome="timed_out", status="timed_out",
@@ -6860,7 +6957,11 @@ def enforce_max_runtime(
                 outcome="timed_out",
                 release_claim=False,
                 end_run=False,
-                event_payload_extra={"pid": pid, "sigkill": killed},
+                event_payload_extra={
+                    "pid": pid,
+                    "sigkill": bool(termination.get("sigkill")),
+                    "termination": termination,
+                },
             )
     return timed_out
 
@@ -6936,7 +7037,7 @@ def detect_stale_running(
 
         # Terminate the worker if it's still host-local.
         termination = _terminate_reclaimed_worker(
-            pid, lock, signal_fn=signal_fn,
+            pid, lock, task_id=tid, signal_fn=signal_fn,
         )
 
         # Never release a claim while our own worker is still alive: that would
